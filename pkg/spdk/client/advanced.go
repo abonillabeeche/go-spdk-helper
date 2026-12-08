@@ -1,10 +1,12 @@
 package client
 
 import (
+	"math"
 	"net"
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"github.com/cockroachdb/errors"
 	"github.com/sirupsen/logrus"
@@ -15,15 +17,49 @@ import (
 	spdkutil "github.com/longhorn/go-spdk-helper/pkg/util"
 )
 
-// calculatePerPollGroupIobufCacheSize returns per poll group iobuf cache sizes that
-// reserve a quarter of the small and large pools across all poll groups.
-func calculatePerPollGroupIobufCacheSize(opts *spdktypes.IobufOptions, pollGroupCount int) (smallCacheSize, largeCacheSize uint32) {
+// enabledNvmfTransportCount is the number of NVMe-oF transports the target of this process
+// is expected to host. See SetEnabledNvmfTransportCount.
+var enabledNvmfTransportCount atomic.Int32
+
+func init() {
+	enabledNvmfTransportCount.Store(1)
+}
+
+// SetEnabledNvmfTransportCount sets how many NVMe-oF transports the target of this process is
+// expected to host, for example 1 when only TCP is enabled on the node and 2 when both TCP and RDMA
+// are enabled. Values below 1 are treated as 1, which is the default.
+//
+// SPDK sizes the iobuf caches of a transport's poll groups so that each transport reserves half of
+// the shared small and large iobuf pools, and the size is fixed when the transport is created. With
+// a count of N, EnsureNvmfTransportType gives every transport 1/N of that half, so the transports
+// together reserve the same half of the pools as a single default transport, independent of the
+// order in which they are created. With a count of 1 transports are created with SPDK's defaults.
+//
+// Call it once at startup, before the first transport is created.
+func SetEnabledNvmfTransportCount(count int) {
+	enabledNvmfTransportCount.Store(int32(max(min(count, math.MaxInt32), 1)))
+}
+
+// GetEnabledNvmfTransportCount returns the value set by SetEnabledNvmfTransportCount.
+func GetEnabledNvmfTransportCount() int {
+	return int(enabledNvmfTransportCount.Load())
+}
+
+// calculatePerPollGroupIobufCacheSize returns per poll group iobuf cache sizes for one of
+// transportCount transports that share SPDK's default transport budget, which is half of the
+// small and large iobuf pools spread over the poll groups. ok is false when transportCount is 1
+// or less: the transport then gets the whole budget and should be created with SPDK's defaults.
+func calculatePerPollGroupIobufCacheSize(opts *spdktypes.IobufOptions, pollGroupCount, transportCount int) (smallCacheSize, largeCacheSize uint32, ok bool) {
+	if transportCount <= 1 {
+		return 0, 0, false
+	}
 	if pollGroupCount < 1 {
 		pollGroupCount = 1
 	}
-	smallCacheSize = uint32(max(opts.SmallPoolCount/4/uint64(pollGroupCount), 1))
-	largeCacheSize = uint32(max(opts.LargePoolCount/4/uint64(pollGroupCount), 1))
-	return smallCacheSize, largeCacheSize
+	divisor := 2 * uint64(transportCount) * uint64(pollGroupCount)
+	smallCacheSize = uint32(max(opts.SmallPoolCount/divisor, 1))
+	largeCacheSize = uint32(max(opts.LargePoolCount/divisor, 1))
+	return smallCacheSize, largeCacheSize, true
 }
 
 // AddDevice adds a device with the given device path, name, and cluster size.
@@ -94,8 +130,8 @@ func DetectAddressFamily(ip string) spdktypes.NvmeAddressFamily {
 // nvmfTransportMu serializes the check-and-create of the NVMe-oF transports.
 // spdk_tgt only rejects a duplicate transport after the first one has been added to every poll group,
 // so concurrent nvmf_create_transport calls can all succeed and leave several transports. Each transport
-// reserves half of the iobuf pools for its per-poll-group caches, so a second one makes the iobuf channel
-// creation of the bdev layer fail, which later crashes spdk_tgt.
+// reserves its share of the iobuf pools for its per-poll-group caches, so a duplicate one makes the iobuf
+// channel creation of the bdev layer fail, which later crashes spdk_tgt.
 var nvmfTransportMu sync.Mutex
 
 // EnsureNvmfTransport creates the TCP transport if spdk_tgt has no TCP transport yet.
@@ -154,15 +190,22 @@ func (c *Client) EnsureNvmfTransportType(trtype spdktypes.NvmeTransportType) err
 
 // createNvmfTransport creates a transport of the given type in a target that has existingCount transports.
 //
-// By default SPDK lets the poll groups of each transport reserve half of the
-// shared iobuf pools, so a second transport in the same target would leave no
-// buffers for I/O and its own poll group caches would be partially populated.
-// A transport added next to an existing one, and the RDMA transport, which is
-// always used next to the TCP frontend on engine nodes, are therefore created
-// with explicit per poll group caches sized to a quarter of the pools. TCP and
-// RDMA together then reserve the same half of the pools as TCP alone.
+// By default SPDK lets the poll groups of each transport reserve half of the shared iobuf pools, so
+// two default transports in the same target would leave no buffers for I/O and the poll group caches
+// of the second one would be only partially populated. The transports configured with
+// SetEnabledNvmfTransportCount therefore share that half evenly. If the target already hosts as many
+// transports as configured, the new one is sized as if one more transport had been configured, which
+// keeps it from starving the pools but makes the transports reserve more than half of them.
 func (c *Client) createNvmfTransport(trtype spdktypes.NvmeTransportType, existingCount int) error {
-	if existingCount == 0 && !strings.EqualFold(string(trtype), string(spdktypes.NvmeTransportTypeRDMA)) {
+	enabledCount := GetEnabledNvmfTransportCount()
+	transportCount := max(enabledCount, existingCount+1)
+	if transportCount > enabledCount {
+		logrus.Warnf("Creating transport with type %v next to %v existing transport(s) while %v enabled transport(s) are configured, "+
+			"so the transports reserve more than half of the iobuf pools; configure the number of enabled transports to share the pools evenly",
+			trtype, existingCount, enabledCount)
+	}
+
+	if transportCount <= 1 {
 		logrus.Infof("Creating transport with type %v", trtype)
 		_, err := c.NvmfCreateTransport(trtype)
 		return err
@@ -176,10 +219,10 @@ func (c *Client) createNvmfTransport(trtype spdktypes.NvmeTransportType, existin
 	if err != nil {
 		return errors.Wrap(err, "failed to get NVMe-oF poll group count")
 	}
-	smallCacheSize, largeCacheSize := calculatePerPollGroupIobufCacheSize(iobufOpts, pollGroupCount)
+	smallCacheSize, largeCacheSize, _ := calculatePerPollGroupIobufCacheSize(iobufOpts, pollGroupCount, transportCount)
 
-	logrus.Infof("Creating transport with type %v and iobuf small/large cache size per poll group %v/%v, %v existing transport(s)",
-		trtype, smallCacheSize, largeCacheSize, existingCount)
+	logrus.Infof("Creating transport with type %v and iobuf small/large cache size per poll group %v/%v (1/%v of the default share), %v existing transport(s)",
+		trtype, smallCacheSize, largeCacheSize, transportCount, existingCount)
 	_, err = c.NvmfCreateTransportWithIobufCacheSize(trtype, smallCacheSize, largeCacheSize)
 	return err
 }
